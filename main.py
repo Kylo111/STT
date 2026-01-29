@@ -35,41 +35,78 @@ def inject_text(text):
         print("BŁĄD: Nie znaleziono wl-copy.")
         return
 
-def audio_capture_loop(worker, stop_event):
+def audio_capture_loop(worker, stop_event, device_id=None):
     def callback(indata, frames, time, status):
         if status:
             print(status)
+        # Debug: check amplitude
+        import numpy as np
+        max_val = np.abs(indata).max()
+        if max_val > 0:
+             # print(f"DEBUG: Audio max amplitude: {max_val}")
+             pass
+        else:
+             print("DEBUG: Captured SILENCE!")
         worker.write_audio(indata.tobytes())
 
     try:
-        with sd.InputStream(samplerate=16000, channels=1, dtype='int16', callback=callback):
+        with sd.InputStream(device=device_id, samplerate=16000, channels=1, dtype='int16', callback=callback):
             while not stop_event.is_set():
                 sd.sleep(100)
     except Exception as e:
         print(f"Audio Error: {e}")
 
+def find_device_by_name(target_name):
+    devices = [evdev.InputDevice(path) for path in evdev.list_devices()]
+    for dev in devices:
+        if dev.name == target_name:
+            return dev.path
+    return None
+
 def main():
     config = load_config()
-    device_path = config['device_path']
+    device_name = config.get('device_name', "Apple Inc. Apple Internal Keyboard / Trackpad")
     key_code = config['key_code']
     
+    # Próba dynamicznego znalezienia urządzenia
+    print(f"Szukanie urządzenia: {device_name}...")
+    device_path = find_device_by_name(device_name)
+    
+    if not device_path:
+        # Fallback to config path if name search fails
+        device_path = config.get('device_path')
+        print(f"OSTRZEŻENIE: Nie znaleziono '{device_name}' po nazwie. Próba użycia ścieżki: {device_path}")
+
     try:
-        # Otwieramy urządzenie w trybie tylko do odczytu, PASYWNIE
         device = evdev.InputDevice(device_path)
-    except FileNotFoundError:
-        print(f"Nie znaleziono urządzenia: {device_path}")
-        sys.exit(1)
-    except PermissionError:
-        print(f"Brak uprawnień do {device_path}. Uruchom install.sh i przeloguj się.")
+    except Exception as e:
+        print(f"BŁĄD: Nie można otworzyć urządzenia {device_path}: {e}")
         sys.exit(1)
     
-    print(f"Uruchamianie serwisu STT (Tryb Pasywny)...")
-    print(f"Urządzenie: {device.name}")
+    print(f"Uruchamianie serwis STT (Tryb Pasywny)...")
+    input_device = None
+    try:
+        devices = sd.query_devices()
+        for i, d in enumerate(devices):
+            if 'Analog' in d['name'] and d['max_input_channels'] > 0:
+                input_device = i
+                print(f"DEBUG: Wybrano mikrofon sprzętowy: {d['name']} (ID: {i})")
+                break
+        if input_device is None:
+             input_device = sd.default.device[0]
+             print(f"DEBUG: Używam domyślnego mikrofonu: {input_device}")
+    except Exception as e:
+        print(f"DEBUG: Błąd detekcji mikrofonu: {e}")
+        
+    print(f"Urządzenie: {device.name} ({device.path})")
     print(f"Nasłuchuję klawisza: {key_code} (F3)")
 
-    # Uruchomienie nakładki graficznej
+    # Uruchomienie nakładki graficznej z opóźnieniem dla stabilności Systemd
     ui_pipe_parent, ui_pipe_child = multiprocessing.Pipe()
     ui_process = multiprocessing.Process(target=run_overlay_process, args=(ui_pipe_child,))
+    
+    # Dajemy systemowi 2 sekundy na pełne załadowanie GUI przed startem dymka
+    time.sleep(2)
     ui_process.start()
 
     # Inicjalizacja Azure
@@ -105,7 +142,7 @@ def main():
                         azure_worker.start()
                         
                         stop_audio_event.clear()
-                        audio_thread = threading.Thread(target=audio_capture_loop, args=(azure_worker, stop_audio_event))
+                        audio_thread = threading.Thread(target=audio_capture_loop, args=(azure_worker, stop_audio_event, input_device))
                         audio_thread.start()
 
                 elif event.value == 0: # Puszczenie
