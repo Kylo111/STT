@@ -1,0 +1,22 @@
+[Unit]
+Description=Azure STT Keyboard Overlay Service
+After=network.target
+
+[Service]
+Type=simple
+Environment=DISPLAY=:0
+Environment=WAYLAND_DISPLAY=wayland-0
+Environment=XDG_RUNTIME_DIR=/run/user/%U
+Environment=PYTHONUNBUFFERED=1
+
+# Systemd don't need quotes here, even with spaces
+WorkingDirectory=/home/kysio/Desktop/STT Azure
+
+# ExecStart needs the absolute path to the venv python
+ExecStart="/home/kysio/Desktop/STT Azure/venv/bin/python" "/home/kysio/Desktop/STT Azure/main.py"
+
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
