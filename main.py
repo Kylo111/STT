@@ -8,10 +8,15 @@ import multiprocessing
 import evdev
 from evdev import uinput, ecodes
 import sounddevice as sd
+from dotenv import load_dotenv
+
+# Load environment variables
+load_dotenv()
 
 # Add app folder to path
 sys.path.append(os.path.join(os.path.dirname(__file__), 'app'))
 from audio_handler import AzureWorker
+from llm_handler import LLMHandler
 from ui_overlay import run_overlay_process
 
 CONFIG_FILE = "app_config.json"
@@ -23,13 +28,29 @@ def load_config():
     with open(CONFIG_FILE, 'r') as f:
         return json.load(f)
 
+def is_terminal_window():
+    try:
+        result = subprocess.run(['xdotool', 'getactivewindow', 'getwindowclassname'], 
+                              capture_output=True, text=True)
+        window_class = result.stdout.strip().lower()
+        terminal_classes = ['alacritty', 'kitty', 'gnome-terminal', 'konsole', 'xfce4-terminal', 
+                          'terminator', 'xterm', 'mate-terminal', 'lxterminal', 'terminology',
+                          'st', 'urxvt', 'foot', 'wezterm']
+        return any(term in window_class for term in terminal_classes)
+    except (FileNotFoundError, Exception):
+        return False
+
 def inject_text(text):
     if not text:
         return
     print(f"Wklejanie tekstu: {text}")
     
     try:
-        p = subprocess.Popen(['wl-copy', '-n'], stdin=subprocess.PIPE)
+        # Kill any existing wl-copy processes to ensure we take control of the clipboard
+        subprocess.run(['pkill', 'wl-copy'], check=False, stderr=subprocess.DEVNULL)
+        
+        # Use -o (--paste-once) so the process exits after the first paste (our Ctrl+V)
+        p = subprocess.Popen(['wl-copy', '-o', '-n'], stdin=subprocess.PIPE)
         p.communicate(input=text.encode('utf-8'))
     except FileNotFoundError:
         print("BŁĄD: Nie znaleziono wl-copy.")
@@ -110,11 +131,18 @@ def main():
     ui_process.start()
 
     # Inicjalizacja Azure
-    azure_worker = AzureWorker(config['azure_key'], config['azure_region'], config['language'])
+    azure_w = AzureWorker(
+        os.getenv('AZURE_SPEECH_KEY', config.get('azure_key')), 
+        os.getenv('AZURE_SPEECH_REGION', config.get('azure_region')), 
+        config['language']
+    )
+    
+    # Inicjalizacja LLM Handler
+    llm_handler = LLMHandler()
 
     # Inicjalizacja wstrzykiwania (uinput)
     cap = {
-        ecodes.EV_KEY: [ecodes.KEY_LEFTCTRL, ecodes.KEY_V]
+        ecodes.EV_KEY: [ecodes.KEY_LEFTCTRL, ecodes.KEY_V, ecodes.KEY_LEFTSHIFT]
     }
     try:
         ui_dev = uinput.UInput(cap, name='AzureSTT-Injector')
@@ -126,50 +154,104 @@ def main():
     stop_audio_event = threading.Event()
     audio_thread = None
 
+    settings_key_code = config.get('settings_key_code')
+    print(f"Nasłuchuję klawisza Settings: {settings_key_code} (F4)")
     print("Gotowy. Aplikacja działa w tle.")
 
     try:
         # Pętla bez grab() - całkowita przezroczystość
         for event in device.read_loop():
-            if event.type == ecodes.EV_KEY and event.code == key_code:
-                if event.value == 1: # Wciśnięcie
-                    if not recording:
-                        print("Start Nagrywania...")
-                        recording = True
-                        ui_pipe_parent.send("SHOW")
-                        
-                        azure_worker = AzureWorker(config['azure_key'], config['azure_region'], config['language'])
-                        azure_worker.start()
-                        
-                        stop_audio_event.clear()
-                        audio_thread = threading.Thread(target=audio_capture_loop, args=(azure_worker, stop_audio_event, input_device))
-                        audio_thread.start()
+            if event.type == ecodes.EV_KEY:
+                # Obsługa klawisza STT (F3)
+                if event.code == key_code:
+                    if event.value == 1: # Wciśnięcie
+                        if not recording:
+                            print("Start Nagrywania...")
+                            recording = True
+                            ui_pipe_parent.send("SHOW")
+                            
+                            # Reload config to ensure language changes are picked up? 
+                            # For Azure worker we might need restart if lang changed. 
+                            # For optimization keep current unless needed.
+                            
+                            azure_w = AzureWorker(
+                                os.getenv('AZURE_SPEECH_KEY', config.get('azure_key')), 
+                                os.getenv('AZURE_SPEECH_REGION', config.get('azure_region')), 
+                                config['language']
+                            )
+                            azure_w.start()
+                            
+                            stop_audio_event.clear()
+                            audio_thread = threading.Thread(target=audio_capture_loop, args=(azure_w, stop_audio_event, input_device))
+                            audio_thread.start()
 
-                elif event.value == 0: # Puszczenie
-                    if recording:
-                        print("Stop Nagrywania...")
-                        recording = False
-                        ui_pipe_parent.send("HIDE")
-                        
-                        stop_audio_event.set()
-                        if audio_thread:
-                            audio_thread.join()
-                        
-                        recognized = azure_worker.stop_and_get_text()
-                        
-                        if recognized:
-                            inject_text(recognized)
-                            if ui_dev:
-                                time.sleep(0.1)
-                                ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 1)
-                                ui_dev.write(ecodes.EV_KEY, ecodes.KEY_V, 1)
-                                ui_dev.syn()
-                                time.sleep(0.05)
-                                ui_dev.write(ecodes.EV_KEY, ecodes.KEY_V, 0)
-                                ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 0)
-                                ui_dev.syn()
-                        else:
-                            print("Nie rozpoznano tekstu.")
+                    elif event.value == 0: # Puszczenie
+                        if recording:
+                            print("Stop Nagrywania...")
+                            recording = False
+                            # Don't hide yet, might be processing
+                            # ui_pipe_parent.send("HIDE") 
+                            
+                            stop_audio_event.set()
+                            if audio_thread:
+                                audio_thread.join()
+                            
+                            recognized = azure_w.stop_and_get_text()
+                            
+                            if recognized:
+                                # Start LLM Processing Phase
+                                # Reload config to get latest prompts
+                                current_config = load_config()
+                                active_idx = current_config.get('active_prompt_index', -1)
+                                prompts = current_config.get('system_prompts', [])
+                                
+                                final_text = recognized
+                                
+                                if active_idx >= 0 and active_idx < len(prompts):
+                                    print(f"Przetwarzanie LLM (Prompt #{active_idx+1})...")
+                                    ui_pipe_parent.send("PROCESSING")
+                                    
+                                    provider = current_config.get('llm_provider', 'openrouter')
+                                    if provider == 'openrouter':
+                                        api_key_llm = os.getenv('OPENROUTER_API_KEY')
+                                    else:
+                                        api_key_llm = os.getenv('GOOGLE_API_KEY')
+                                        
+                                    model = current_config.get('selected_model')
+                                    sys_prompt = prompts[active_idx]
+                                    
+                                    processed = llm_handler.process_text(recognized, provider, api_key_llm, model, sys_prompt)
+                                    if processed:
+                                        final_text = processed
+                                    else:
+                                        print("LLM zwrócił pusty wynik, używam oryginału.")
+                                
+                                ui_pipe_parent.send("HIDE")
+                                inject_text(final_text)
+                                
+                                if ui_dev:
+                                    use_terminal_shortcut = is_terminal_window()
+                                    time.sleep(0.1)
+                                    ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 1)
+                                    if use_terminal_shortcut:
+                                        ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 1)
+                                    ui_dev.write(ecodes.EV_KEY, ecodes.KEY_V, 1)
+                                    ui_dev.syn()
+                                    time.sleep(0.05)
+                                    ui_dev.write(ecodes.EV_KEY, ecodes.KEY_V, 0)
+                                    if use_terminal_shortcut:
+                                        ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTSHIFT, 0)
+                                    ui_dev.write(ecodes.EV_KEY, ecodes.KEY_LEFTCTRL, 0)
+                                    ui_dev.syn()
+                            else:
+                                print("Nie rozpoznano tekstu.")
+                                ui_pipe_parent.send("HIDE")
+
+                # Obsługa klawisza Ustawień (F4)
+                elif event.code == settings_key_code:
+                    if event.value == 1: # Wciśnięcie
+                        print("Otwieranie okna ustawień...")
+                        subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), 'app', 'settings_window.py')])
 
     except KeyboardInterrupt:
         print("Zamykanie...")

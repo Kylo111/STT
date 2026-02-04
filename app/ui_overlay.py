@@ -1,5 +1,5 @@
 from PyQt6.QtWidgets import QApplication, QWidget, QLabel
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QObject, QThread
 from PyQt6.QtGui import QFont
 
 class OverlaySignal(QObject):
@@ -43,6 +43,29 @@ class RecordOverlay(QWidget):
         else:
             self.hide()
 
+    def adjust_size_custom(self):
+        self.label.adjustSize()
+        self.resize(self.label.width(), self.label.height())
+
+class PipeReader(QThread):
+    msg_received = pyqtSignal(str)
+
+    def __init__(self, pipe_conn):
+        super().__init__()
+        self.pipe_conn = pipe_conn
+        self.running = True
+
+    def run(self):
+        while self.running:
+            try:
+                if self.pipe_conn.poll(0.5): # Wait for data with timeout to check running flag
+                    msg = self.pipe_conn.recv()
+                    self.msg_received.emit(msg)
+            except EOFError:
+                break
+            except Exception:
+                break
+
 def run_overlay_process(pipe_conn):
     """
     Independent process for UI. 
@@ -52,19 +75,36 @@ def run_overlay_process(pipe_conn):
     app = QApplication(sys.argv)
     overlay = RecordOverlay()
     
-    # Check pipe periodically
-    timer = QTimer()
-    def check_pipe():
-        if pipe_conn.poll():
-            msg = pipe_conn.recv()
-            if msg == "SHOW":
-                overlay.show()
-            elif msg == "HIDE":
-                overlay.hide()
-            elif msg == "EXIT":
-                app.quit()
-    
-    timer.timeout.connect(check_pipe)
-    timer.start(100) # Check every 100ms
+    def handle_message(msg):
+        if msg == "SHOW":
+            overlay.label.setText(" 🔴 Nagrywanie... ")
+            overlay.label.setStyleSheet("""
+                background-color: rgba(200, 20, 20, 200);
+                color: white;
+                border-radius: 10px;
+                padding: 10px;
+                font-weight: bold;
+            """)
+            overlay.adjust_size_custom()
+            overlay.show()
+        elif msg == "PROCESSING":
+            overlay.label.setText(" ⏳ Przetwarzanie AI... ")
+            overlay.label.setStyleSheet("""
+                background-color: rgba(20, 100, 200, 200);
+                color: white;
+                border-radius: 10px;
+                padding: 10px;
+                font-weight: bold;
+            """)
+            overlay.adjust_size_custom()
+            overlay.show()
+        elif msg == "HIDE":
+            overlay.hide()
+        elif msg == "EXIT":
+            app.quit()
+
+    reader = PipeReader(pipe_conn)
+    reader.msg_received.connect(handle_message)
+    reader.start()
     
     sys.exit(app.exec())
