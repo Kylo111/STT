@@ -83,23 +83,51 @@ def main():
     
     # Azure Config
     print("\n--- Konfiguracja Azure ---")
-    azure_key = input("Podaj klucz Azure Speech API: ").strip()
+    azure_key = input("Podaj klucz Azure Speech API (zostanie zapisany w .env): ").strip()
     azure_region = input("Podaj region Azure (np. eastus, westeurope): ").strip()
     language = input("Język nagrywania (domyślnie pl-PL): ").strip() or "pl-PL"
+
+    # Save sensitive data to .env
+    env_content = {}
+    if os.path.exists(".env"):
+        with open(".env", "r") as f:
+            for line in f:
+                if "=" in line:
+                    k, v = line.strip().split("=", 1)
+                    env_content[k] = v
+    
+    if azure_key:
+        env_content["AZURE_SPEECH_KEY"] = azure_key
+    if azure_region:
+        env_content["AZURE_SPEECH_REGION"] = azure_region
+    
+    with open(".env", "w") as f:
+        for k, v in env_content.items():
+            f.write(f"{k}={v}\n")
 
     config = {
         "device_path": selected_device.path,
         "device_name": selected_device.name,
         "key_code": key_code,
-        "azure_key": azure_key,
-        "azure_region": azure_region,
+        "azure_region": azure_region or env_content.get("AZURE_SPEECH_REGION", "westeurope"),
         "language": language
     }
+
+    # Preserve other fields if config exists
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE, 'r') as f:
+            old_config = json.load(f)
+            # Remove keys if they were there
+            old_config.pop("azure_key", None)
+            old_config.pop("openrouter_key", None)
+            old_config.pop("google_key", None)
+            old_config.update(config)
+            config = old_config
 
     with open(CONFIG_FILE, 'w') as f:
         json.dump(config, f, indent=4)
     
-    print(f"\nZapisano konfigurację do {CONFIG_FILE}.")
+    print(f"\nZapisano konfigurację do {CONFIG_FILE} oraz klucze do .env.")
     print("Możesz teraz uruchomić aplikację.")
 
 if __name__ == "__main__":

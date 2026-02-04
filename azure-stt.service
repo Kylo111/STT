@@ -1,8 +1,6 @@
 [Unit]
 Description=Azure STT Keyboard Overlay Service
-# Czekamy na pełną sesję graficzną użytkownika
-After=graphical-session.target
-PartOf=graphical-session.target
+After=network.target
 
 [Service]
 Type=simple
@@ -12,16 +10,16 @@ Environment=WAYLAND_DISPLAY=wayland-0
 Environment=XDG_RUNTIME_DIR=/run/user/1000
 Environment=QT_QPA_PLATFORM=wayland;xcb
 
-# Dajemy systemowi czas na "odetchnięcie" po starcie Pulpitu
+# Dajemy systemowi czas na załadowanie GUI
 ExecStartPre=/bin/sleep 5
 
 WorkingDirectory=/home/kysio/Desktop/STT Azure
 ExecStart="/home/kysio/Desktop/STT Azure/venv/bin/python" "/home/kysio/Desktop/STT Azure/main.py"
 
-Restart=on-failure
-RestartSec=5
+Restart=always
+RestartSec=3
+StartLimitIntervalSec=0
 
 [Install]
-# Reagujemy na start sesji graficznej
-WantedBy=graphical-session.target
+WantedBy=default.target
 
