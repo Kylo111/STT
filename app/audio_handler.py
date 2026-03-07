@@ -3,8 +3,9 @@ import io
 import wave
 import os
 
+
 class GeminiSTTWorker:
-    """Speech-to-text worker using Google Gemini multimodal API."""
+    """Speech-to-text worker using Google Gemini multimodal API (new google-genai SDK)."""
 
     TRANSCRIPTION_PROMPT = (
         "Przepisz wypowiedź z audio na poprawny, naturalny tekst po polsku.\n\n"
@@ -19,16 +20,23 @@ class GeminiSTTWorker:
         "Zwróć tylko finalny, przeredagowany tekst."
     )
 
-    def __init__(self, api_key, model="gemini-2.5-flash", user_prompt="", grounding_enabled: bool = False):
-        import google.generativeai as genai
+    def __init__(self, api_key, model="gemini-2.5-flash", user_prompt="",
+                 grounding_enabled: bool = False,
+                 thinking_enabled: bool = False,
+                 thinking_level: str = ""):
+        from google import genai
+        from google.genai import types
         self._genai = genai
+        self._types = types
         self._api_key = api_key
         self._model_name = model
         self._user_prompt = user_prompt
         self._grounding_enabled = grounding_enabled
+        self._thinking_enabled = thinking_enabled
+        self._thinking_level = thinking_level
         self._audio_buffer = bytearray()
 
-        genai.configure(api_key=api_key)
+        self._client = genai.Client(api_key=api_key)
 
     def start(self):
         print("DEBUG: Starting Gemini STT Recording (buffering)")
@@ -45,6 +53,8 @@ class GeminiSTTWorker:
         print(f"DEBUG: Gemini STT — bufor: {len(self._audio_buffer)} bajtów")
 
         try:
+            types = self._types
+
             # Create WAV in memory instead of disk (MUCH FASTER)
             wav_io = io.BytesIO()
             with wave.open(wav_io, 'wb') as wf:
@@ -52,29 +62,44 @@ class GeminiSTTWorker:
                 wf.setsampwidth(2)
                 wf.setframerate(16000)
                 wf.writeframes(bytes(self._audio_buffer))
-            
+
             wav_data = wav_io.getvalue()
-            
-            # Restore the high-quality transcription prompt
+
+            # Build the prompt
             prompt_to_send = self.TRANSCRIPTION_PROMPT
             if self._user_prompt:
                 prompt_to_send += f"\n\nDodatkowa instrukcja od użytkownika:\n{self._user_prompt}"
-                
-            tools = [{"google_search": {}}] if self._grounding_enabled else None
-            model = self._genai.GenerativeModel(
-                model_name=self._model_name,
-                tools=tools
-            )
 
-            # Optimization: Send bytes directly to Gemini without using File API (upload_file)
-            # This skips the slow upload/indexing step on Google servers which took 5-8 seconds.
-            response = model.generate_content([
-                {
-                    "mime_type": "audio/wav",
-                    "data": wav_data
-                },
-                prompt_to_send
-            ])
+            # Build config
+            config_kwargs = {}
+
+            # Google Grounding (Search)
+            if self._grounding_enabled:
+                config_kwargs['tools'] = [types.Tool(google_search=types.GoogleSearch())]
+
+            # Thinking config
+            if self._thinking_enabled and self._thinking_level:
+                level_str = self._thinking_level.upper()
+                try:
+                    level_enum = types.ThinkingLevel[level_str]
+                    config_kwargs['thinking_config'] = types.ThinkingConfig(
+                        thinking_level=level_enum
+                    )
+                    print(f"DEBUG: Thinking enabled, level: {level_str}")
+                except (KeyError, ValueError) as e:
+                    print(f"OSTRZEŻENIE: Nieznany thinking_level '{self._thinking_level}': {e}. Pomijam thinking.")
+
+            config = types.GenerateContentConfig(**config_kwargs) if config_kwargs else None
+
+            # Send audio bytes directly to Gemini
+            response = self._client.models.generate_content(
+                model=self._model_name,
+                contents=[
+                    types.Part.from_bytes(data=wav_data, mime_type="audio/wav"),
+                    prompt_to_send
+                ],
+                config=config
+            )
 
             result = response.text.strip() if response.text else ""
             print(f"DEBUG: Gemini STT result: {result}")

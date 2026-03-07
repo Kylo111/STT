@@ -4,7 +4,8 @@ import os
 import fcntl
 from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout,
                              QLabel, QLineEdit, QPushButton, 
-                             QTextEdit, QGridLayout, QCheckBox)
+                             QTextEdit, QGridLayout, QCheckBox,
+                             QComboBox, QHBoxLayout)
 from PyQt6.QtCore import Qt, pyqtSignal
 from dotenv import load_dotenv
 
@@ -13,6 +14,8 @@ load_dotenv(env_path)
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app_config.json")
 LOCK_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "settings.lock")
+
+THINKING_LEVELS = ["minimal", "low", "medium", "high"]
 
 class PromptButton(QPushButton):
     doubleClicked = pyqtSignal(int)
@@ -29,12 +32,12 @@ class PromptButton(QPushButton):
         super().mouseDoubleClickEvent(event)
 
 class EditPromptWindow(QWidget):
-    def __init__(self, index, title, prompt_text, grounding, save_callback):
+    def __init__(self, index, title, prompt_text, grounding, thinking, thinking_level, save_callback):
         super().__init__()
         self.index = index
         self.save_callback = save_callback
         self.setWindowTitle(f"Edycja Prompta #{index + 1}")
-        self.setGeometry(150, 150, 400, 350)
+        self.setGeometry(150, 150, 400, 400)
         
         layout = QVBoxLayout()
         
@@ -50,10 +53,38 @@ class EditPromptWindow(QWidget):
         self.grounding_cb.setChecked(grounding)
         layout.addWidget(self.grounding_cb)
         
+        # Thinking section
+        thinking_row = QHBoxLayout()
+        self.thinking_cb = QCheckBox("Thinking")
+        self.thinking_cb.setChecked(thinking)
+        thinking_row.addWidget(self.thinking_cb)
+        
+        self.thinking_level_combo = QComboBox()
+        self.thinking_level_combo.addItems(THINKING_LEVELS)
+        # Set current level from config, default to "low"
+        current_level = thinking_level if thinking_level in THINKING_LEVELS else "low"
+        self.thinking_level_combo.setCurrentText(current_level)
+        self.thinking_level_combo.setEnabled(thinking)
+        self.thinking_level_combo.setMinimumWidth(100)
+        thinking_row.addWidget(self.thinking_level_combo)
+        
+        thinking_row.addStretch()
+        layout.addLayout(thinking_row)
+        
+        # Connect checkbox to enable/disable dropdown
+        self.thinking_cb.toggled.connect(self.thinking_level_combo.setEnabled)
+        
         self.setLayout(layout)
 
     def closeEvent(self, event):
-        self.save_callback(self.index, self.title_edit.text(), self.prompt_edit.toPlainText(), self.grounding_cb.isChecked())
+        self.save_callback(
+            self.index,
+            self.title_edit.text(),
+            self.prompt_edit.toPlainText(),
+            self.grounding_cb.isChecked(),
+            self.thinking_cb.isChecked(),
+            self.thinking_level_combo.currentText()
+        )
         event.accept()
 
 class SettingsWindow(QWidget):
@@ -67,11 +98,15 @@ class SettingsWindow(QWidget):
     def ensure_config_defaults(self):
         if 'prompts' not in self.config:
             self.config['prompts'] = [
-                {"title": f"Prompt {i+1}", "text": "", "grounding": False} for i in range(4)
+                {"title": f"Prompt {i+1}", "text": "", "grounding": False, "thinking": False, "thinking_level": "low"} for i in range(4)
             ]
         for p in self.config['prompts']:
             if 'grounding' not in p:
                 p['grounding'] = False
+            if 'thinking' not in p:
+                p['thinking'] = False
+            if 'thinking_level' not in p:
+                p['thinking_level'] = "low"
         if 'active_prompt_index' not in self.config:
             self.config['active_prompt_index'] = -1
 
@@ -128,8 +163,14 @@ class SettingsWindow(QWidget):
         active_index = self.config.get('active_prompt_index', -1)
         for i, btn in enumerate(self.buttons):
             title = self.config['prompts'][i]['title']
+            badges = []
             if self.config['prompts'][i].get('grounding'):
-                title += " (G)"
+                badges.append("G")
+            if self.config['prompts'][i].get('thinking'):
+                level = self.config['prompts'][i].get('thinking_level', 'low')
+                badges.append(f"T:{level[0].upper()}")
+            if badges:
+                title += f" ({', '.join(badges)})"
             btn.setText(title)
             if i == active_index:
                 btn.setStyleSheet("background-color: #3b82f6; color: white; font-weight: bold; font-size: 14px; border-radius: 8px;")
@@ -138,13 +179,23 @@ class SettingsWindow(QWidget):
 
     def open_edit_window(self, index):
         p = self.config['prompts'][index]
-        self.edit_window = EditPromptWindow(index, p['title'], p['text'], p.get('grounding', False), self.save_prompt)
+        self.edit_window = EditPromptWindow(
+            index,
+            p['title'],
+            p['text'],
+            p.get('grounding', False),
+            p.get('thinking', False),
+            p.get('thinking_level', 'low'),
+            self.save_prompt
+        )
         self.edit_window.show()
 
-    def save_prompt(self, index, title, text, grounding):
+    def save_prompt(self, index, title, text, grounding, thinking, thinking_level):
         self.config['prompts'][index]['title'] = title
         self.config['prompts'][index]['text'] = text
         self.config['prompts'][index]['grounding'] = grounding
+        self.config['prompts'][index]['thinking'] = thinking
+        self.config['prompts'][index]['thinking_level'] = thinking_level
         self.save_config()
         self.update_buttons()
 

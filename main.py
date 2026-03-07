@@ -309,16 +309,22 @@ def main():
                             prompts = config.get('prompts', [])
                             sys_prompt = ""
                             grounding_active = False
+                            thinking_active = False
+                            thinking_level = ""
                             if active_idx >= 0 and active_idx < len(prompts):
                                 p = prompts[active_idx]
                                 sys_prompt = p.get('text', '')
                                 grounding_active = p.get('grounding', False)
+                                thinking_active = p.get('thinking', False)
+                                thinking_level = p.get('thinking_level', 'low')
                             
                             stt_worker = GeminiSTTWorker(
                                 api_key=os.getenv('GOOGLE_API_KEY'),
                                 model=os.getenv('GEMINI_MODEL', 'gemini-2.5-flash'),
                                 user_prompt=sys_prompt,
-                                grounding_enabled=grounding_active
+                                grounding_enabled=grounding_active,
+                                thinking_enabled=thinking_active,
+                                thinking_level=thinking_level
                             )
                             
                             stop_audio_event.clear()
