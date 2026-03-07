@@ -134,6 +134,12 @@ class SettingsWindow(QWidget):
         self.setLayout(layout)
         self.edit_window = None
 
+    def keyPressEvent(self, event):
+        # Zamknij na F4 lub Escape
+        if event.key() == Qt.Key.Key_F4 or event.key() == Qt.Key.Key_Escape:
+            self.close()
+        super().keyPressEvent(event)
+
     def load_config(self):
         if not os.path.exists(CONFIG_FILE):
             return {}
@@ -204,11 +210,15 @@ if __name__ == '__main__':
     f = open(LOCK_FILE, 'w')
     try:
         fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        f.write(str(os.getpid()))
+        f.flush()
     except IOError:
         print("Ustawienia są już otwarte.")
         sys.exit(0)
 
     app = QApplication(sys.argv)
     window = SettingsWindow()
+    # Ensure file handle stays open to keep the lock
+    window._lock_file = f 
     window.show()
     sys.exit(app.exec())

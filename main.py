@@ -286,6 +286,7 @@ def main():
 
     settings_key_code = config.get('settings_key_code')
     print(f"Nasłuchuję klawisza Settings: {settings_key_code} (F4)")
+    settings_process = None
     
     start_sleep_monitor(ui_dev_ref, cap)
     
@@ -377,8 +378,47 @@ def main():
 
                 elif event.code == settings_key_code:
                     if event.value == 1:
-                        print("Otwieranie okna ustawień...")
-                        subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), 'app', 'settings_window.py')])
+                        # Sprawdź czy okno jest otwarte (przez nas lub zewnętrznie)
+                        is_running = False
+                        if settings_process and settings_process.poll() is None:
+                            is_running = True
+                        else:
+                            # Spróbuj sprawdzić plik lock
+                            if os.path.exists("settings.lock"):
+                                try:
+                                    with open("settings.lock", 'r') as f:
+                                        pid_str = f.read().strip()
+                                        if pid_str:
+                                            pid = int(pid_str)
+                                            # Sprawdź czy proces o tym PID istnieje i jest naszym oknem
+                                            os.kill(pid, 0) # Test czy istnieje
+                                            is_running = True
+                                            # Skonstruuj obiekt "dummy" do zabicia
+                                            class MockProc:
+                                                def __init__(self, p): self.pid = p
+                                                def terminate(self): os.kill(self.pid, signal.SIGTERM)
+                                                def kill(self): os.kill(self.pid, signal.SIGKILL)
+                                                def wait(self, timeout=None): pass
+                                                def poll(self): return None
+                                            settings_process = MockProc(pid)
+                                except (OSError, ValueError):
+                                    pass
+
+                        if not is_running:
+                            print("Otwieranie okna ustawień...")
+                            settings_process = subprocess.Popen([sys.executable, os.path.join(os.path.dirname(__file__), 'app', 'settings_window.py')])
+                        else:
+                            print("Zamykanie okna ustawień (F4)...")
+                            settings_process.terminate()
+                            try:
+                                if hasattr(settings_process, 'wait'):
+                                    settings_process.wait(timeout=0.5)
+                                else:
+                                    time.sleep(0.3)
+                            except:
+                                if hasattr(settings_process, 'kill'):
+                                    settings_process.kill()
+                            settings_process = None
 
     except KeyboardInterrupt:
         print("Zamykanie...")
@@ -389,6 +429,8 @@ def main():
         release_clipboard()
         ui_pipe_parent.send("EXIT")
         ui_process.join()
+        if settings_process and settings_process.poll() is None:
+            settings_process.terminate()
         if ui_dev_ref[0]:
             ui_dev_ref[0].close()
 
