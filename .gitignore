@@ -3,3 +3,5 @@ __pycache__/
 *.pyc
 .env
 app_config.json
+venv_bak/
+*.lock

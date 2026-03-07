@@ -1,49 +1,87 @@
-import azure.cognitiveservices.speech as speechsdk
 import time
+import io
+import wave
+import os
 
-class AzureWorker:
-    def __init__(self, key, region, language="pl-PL"):
-        self.speech_config = speechsdk.SpeechConfig(subscription=key, region=region)
-        self.speech_config.speech_recognition_language = language
-        # Optimize for latency
-        self.speech_config.set_property(speechsdk.PropertyId.Speech_SegmentationSilenceTimeoutMs, "100")
-        
-        # Stream setup
-        self.push_stream = speechsdk.audio.PushAudioInputStream()
-        audio_config = speechsdk.audio.AudioConfig(stream=self.push_stream)
-        
-        self.recognizer = speechsdk.SpeechRecognizer(speech_config=self.speech_config, audio_config=audio_config)
-        
-        # Buffer
-        self.recognized_text = []
-        
-        # Hooks
-        self.recognizer.recognized.connect(self.on_recognized)
-        # self.recognizer.recognizing.connect(self.on_recognizing) # Optional: intermediate results
+class GeminiSTTWorker:
+    """Speech-to-text worker using Google Gemini multimodal API."""
 
-    def on_recognized(self, evt):
-        if evt.result.reason == speechsdk.ResultReason.RecognizedSpeech:
-            print(f"DEBUG: Recognized: {evt.result.text}")
-            self.recognized_text.append(evt.result.text)
+    TRANSCRIPTION_PROMPT = (
+        "Przepisz wypowiedź z audio na poprawny, naturalny tekst po polsku.\n\n"
+        "Zasady:\n"
+        "- Nie twórz transkrypcji dosłownej.\n"
+        "- Zachowaj sens wypowiedzi, ale popraw gramatykę, składnię i interpunkcję.\n"
+        "- Usuń pauzy, zawahania, powtórzenia, zająknięcia i słowa-wypełniacze.\n"
+        "- Nie dziel zdań tylko dlatego, że w nagraniu była pauza.\n"
+        "- Stawiaj kropki i wielkie litery tylko tam, gdzie wynikają z sensu wypowiedzi.\n"
+        "- Nie dopowiadaj informacji, których nie ma w audio.\n"
+        "- Jeśli fragment jest niepewny, wpisz [niezrozumiałe].\n\n"
+        "Zwróć tylko finalny, przeredagowany tekst."
+    )
+
+    def __init__(self, api_key, model="gemini-2.5-flash", user_prompt="", grounding_enabled: bool = False):
+        import google.generativeai as genai
+        self._genai = genai
+        self._api_key = api_key
+        self._model_name = model
+        self._user_prompt = user_prompt
+        self._grounding_enabled = grounding_enabled
+        self._audio_buffer = bytearray()
+
+        genai.configure(api_key=api_key)
 
     def start(self):
-        print("DEBUG: Starting Azure Recognition")
-        self.recognized_text = []
-        self.recognizer.start_continuous_recognition_async()
-
-    def stop_and_get_text(self):
-        """
-        Stops recognition and returns the full text.
-        """
-        print("DEBUG: Stopping Azure Recognition...")
-        # Close stream to flush buffers
-        self.push_stream.close()
-        
-        # Stop async
-        stop_future = self.recognizer.stop_continuous_recognition_async()
-        stop_future.get() # Wait for completion
-        
-        return " ".join(self.recognized_text)
+        print("DEBUG: Starting Gemini STT Recording (buffering)")
+        self._audio_buffer = bytearray()
 
     def write_audio(self, data):
-        self.push_stream.write(data)
+        self._audio_buffer.extend(data)
+
+    def stop_and_get_text(self):
+        if not self._audio_buffer:
+            print("DEBUG: Gemini STT — pusty bufor audio.")
+            return ""
+
+        print(f"DEBUG: Gemini STT — bufor: {len(self._audio_buffer)} bajtów")
+
+        try:
+            # Create WAV in memory instead of disk (MUCH FASTER)
+            wav_io = io.BytesIO()
+            with wave.open(wav_io, 'wb') as wf:
+                wf.setnchannels(1)
+                wf.setsampwidth(2)
+                wf.setframerate(16000)
+                wf.writeframes(bytes(self._audio_buffer))
+            
+            wav_data = wav_io.getvalue()
+            
+            # Restore the high-quality transcription prompt
+            prompt_to_send = self.TRANSCRIPTION_PROMPT
+            if self._user_prompt:
+                prompt_to_send += f"\n\nDodatkowa instrukcja od użytkownika:\n{self._user_prompt}"
+                
+            tools = [{"google_search": {}}] if self._grounding_enabled else None
+            model = self._genai.GenerativeModel(
+                model_name=self._model_name,
+                tools=tools
+            )
+
+            # Optimization: Send bytes directly to Gemini without using File API (upload_file)
+            # This skips the slow upload/indexing step on Google servers which took 5-8 seconds.
+            response = model.generate_content([
+                {
+                    "mime_type": "audio/wav",
+                    "data": wav_data
+                },
+                prompt_to_send
+            ])
+
+            result = response.text.strip() if response.text else ""
+            print(f"DEBUG: Gemini STT result: {result}")
+            return result
+
+        except Exception as e:
+            print(f"BŁĄD: Gemini STT: {e}")
+            import traceback
+            traceback.print_exc()
+            return ""

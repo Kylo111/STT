@@ -1,199 +1,162 @@
 import sys
 import json
 import os
-from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout, QHBoxLayout, 
-                             QLabel, QLineEdit, QComboBox, QPushButton, 
-                             QTextEdit, QRadioButton, QButtonGroup, QScrollArea, QFrame, QMessageBox)
-from PyQt6.QtCore import Qt
+import fcntl
+from PyQt6.QtWidgets import (QApplication, QWidget, QVBoxLayout,
+                             QLabel, QLineEdit, QPushButton, 
+                             QTextEdit, QGridLayout, QCheckBox)
+from PyQt6.QtCore import Qt, pyqtSignal
 from dotenv import load_dotenv
 
-# Load environment variables
-load_dotenv()
-
-# Add current dir to sys.path to ensure we can import local modules
-sys.path.append(os.path.dirname(os.path.abspath(__file__)))
-from llm_handler import LLMHandler
+env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), '.env')
+load_dotenv(env_path)
 
 CONFIG_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "app_config.json")
+LOCK_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "settings.lock")
+
+class PromptButton(QPushButton):
+    doubleClicked = pyqtSignal(int)
+
+    def __init__(self, index, text, parent=None):
+        super().__init__(text, parent)
+        self.index = index
+        self.setMinimumHeight(100)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+
+    def mouseDoubleClickEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.doubleClicked.emit(self.index)
+        super().mouseDoubleClickEvent(event)
+
+class EditPromptWindow(QWidget):
+    def __init__(self, index, title, prompt_text, grounding, save_callback):
+        super().__init__()
+        self.index = index
+        self.save_callback = save_callback
+        self.setWindowTitle(f"Edycja Prompta #{index + 1}")
+        self.setGeometry(150, 150, 400, 350)
+        
+        layout = QVBoxLayout()
+        
+        layout.addWidget(QLabel("Opis na przycisku:"))
+        self.title_edit = QLineEdit(title)
+        layout.addWidget(self.title_edit)
+        
+        layout.addWidget(QLabel("Instrukcja (Prompt):"))
+        self.prompt_edit = QTextEdit(prompt_text)
+        layout.addWidget(self.prompt_edit)
+        
+        self.grounding_cb = QCheckBox("Włącz Google Grounding (Wyszukiwarka)")
+        self.grounding_cb.setChecked(grounding)
+        layout.addWidget(self.grounding_cb)
+        
+        self.setLayout(layout)
+
+    def closeEvent(self, event):
+        self.save_callback(self.index, self.title_edit.text(), self.prompt_edit.toPlainText(), self.grounding_cb.isChecked())
+        event.accept()
 
 class SettingsWindow(QWidget):
     def __init__(self):
         super().__init__()
-        self.llm_handler = LLMHandler()
+        self.config = self.load_config()
+        self.ensure_config_defaults()
         self.initUI()
-        self.load_config()
+        self.update_buttons()
+
+    def ensure_config_defaults(self):
+        if 'prompts' not in self.config:
+            self.config['prompts'] = [
+                {"title": f"Prompt {i+1}", "text": "", "grounding": False} for i in range(4)
+            ]
+        for p in self.config['prompts']:
+            if 'grounding' not in p:
+                p['grounding'] = False
+        if 'active_prompt_index' not in self.config:
+            self.config['active_prompt_index'] = -1
 
     def initUI(self):
-        self.setWindowTitle("Ustawienia STT & LLM")
-        self.setGeometry(100, 100, 500, 600)
+        self.setWindowTitle("Ustawienia STT Gemini")
+        self.setGeometry(100, 100, 500, 300)
         
         layout = QVBoxLayout()
         
-        # --- Info ---
-        info_label = QLabel("Klucze API są ładowane z pliku .env")
+        info_label = QLabel("Kliknij przycisk, by aktywować dany prompt. Dwuklik: edycja prompta.")
         info_label.setStyleSheet("color: #666; font-style: italic;")
+        info_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         layout.addWidget(info_label)
 
-        # --- Provider Selection ---
-        layout.addWidget(QLabel("Dostawca LLM:"))
-        self.provider_combo = QComboBox()
-        self.provider_combo.addItems(["openrouter", "google"])
-        layout.addWidget(self.provider_combo)
-        
-        # --- Models ---
-        layout.addWidget(QLabel("Model:"))
-        hbox_models = QHBoxLayout()
-        self.btn_load_models = QPushButton("Pobierz listę modeli")
-        self.btn_load_models.clicked.connect(self.load_models)
-        hbox_models.addWidget(self.btn_load_models)
-        
-        self.model_combo = QComboBox()
-        self.model_combo.setEditable(True) 
-        hbox_models.addWidget(self.model_combo, 1)
-        layout.addLayout(hbox_models)
-
-        # --- System Prompts ---
-        layout.addWidget(QLabel("Prompty Systemowe:"))
-        
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll_content = QWidget()
-        scroll_layout = QVBoxLayout(scroll_content)
-        
-        self.prompt_group = QButtonGroup()
-        self.prompt_widgets = []
-        
-        # Option for "No Prompt"
-        no_prompt_rb = QRadioButton("0. Brak Promptu (Tylko transkrypcja)")
-        no_prompt_rb.setChecked(True)
-        self.prompt_group.addButton(no_prompt_rb, -1)
-        scroll_layout.addWidget(no_prompt_rb)
-
-        for i in range(5):
-            frame = QFrame()
-            frame.setFrameShape(QFrame.Shape.StyledPanel)
-            f_layout = QVBoxLayout(frame)
-            f_layout.setContentsMargins(5,5,5,5)
+        grid = QGridLayout()
+        self.buttons = []
+        for i in range(4):
+            btn = PromptButton(i, self.config['prompts'][i]['title'])
+            btn.clicked.connect(lambda checked, idx=i: self.toggle_prompt(idx))
+            btn.doubleClicked.connect(self.open_edit_window)
+            self.buttons.append(btn)
+            grid.addWidget(btn, i // 2, i % 2)
             
-            rb = QRadioButton(f"Prompt #{i+1}")
-            self.prompt_group.addButton(rb, i)
-            f_layout.addWidget(rb)
-            
-            text_edit = QTextEdit()
-            text_edit.setPlaceholderText(f"Wpisz instrukcję dla modelu...")
-            text_edit.setMaximumHeight(80)
-            f_layout.addWidget(text_edit)
-            
-            self.prompt_widgets.append(text_edit)
-            scroll_layout.addWidget(frame)
-
-        scroll.setWidget(scroll_content)
-        layout.addWidget(scroll)
-
-        # --- Buttons ---
-        btn_box = QHBoxLayout()
-        btn_save = QPushButton("Zapisz i Zamknij")
-        btn_save.clicked.connect(self.save_config)
-        btn_cancel = QPushButton("Anuluj")
-        btn_cancel.clicked.connect(self.close)
-        
-        btn_box.addWidget(btn_save)
-        btn_box.addWidget(btn_cancel)
-        layout.addLayout(btn_box)
-
+        layout.addLayout(grid)
         self.setLayout(layout)
-
-        # Connect signals
-        self.provider_combo.currentIndexChanged.connect(self.on_provider_changed)
-
-    def on_provider_changed(self, index):
-        pass
+        self.edit_window = None
 
     def load_config(self):
         if not os.path.exists(CONFIG_FILE):
-             return
-
+            return {}
         try:
             with open(CONFIG_FILE, 'r') as f:
-                config = json.load(f)
-                
-            self.provider_combo.setCurrentText(config.get('llm_provider', 'openrouter'))
-            
-            selected_model = config.get('selected_model', '')
-            if selected_model:
-                self.model_combo.addItem(selected_model)
-                self.model_combo.setCurrentText(selected_model)
-            
-            prompts = config.get('system_prompts', [""]*5)
-            for i, p_text in enumerate(prompts):
-                if i < len(self.prompt_widgets):
-                    self.prompt_widgets[i].setPlainText(p_text)
-            
-            active_index = config.get('active_prompt_index', -1)
-            btn = self.prompt_group.button(active_index)
-            if btn:
-                btn.setChecked(True)
-            else:
-                self.prompt_group.button(-1).setChecked(True)
-                
+                return json.load(f)
         except Exception as e:
             print(f"Error loading config: {e}")
+            return {}
 
     def save_config(self):
-        config = {}
-        if os.path.exists(CONFIG_FILE):
-             with open(CONFIG_FILE, 'r') as f:
-                 config = json.load(f)
+        try:
+            with open(CONFIG_FILE, 'w') as f:
+                json.dump(self.config, f, indent=4)
+        except Exception as e:
+            print(f"Error saving config: {e}")
 
-        config['llm_provider'] = self.provider_combo.currentText()
-        config['selected_model'] = self.model_combo.currentText()
-        
-        prompts = [w.toPlainText() for w in self.prompt_widgets]
-        config['system_prompts'] = prompts
-        
-        config['active_prompt_index'] = self.prompt_group.checkedId()
-        
-        # Ensure F4 key is there (should have been set by find_f4.py, but just in case)
-        if 'settings_key_code' not in config:
-             # Default fallback? No, don't touch if not knowing.
-             pass
-
-        with open(CONFIG_FILE, 'w') as f:
-            json.dump(config, f, indent=4)
-        
-        print("Ustawienia zapisane.")
-        self.close()
-
-    def get_current_api_key(self):
-        provider = self.provider_combo.currentText()
-        if provider == 'openrouter':
-            return os.getenv('OPENROUTER_API_KEY')
-        elif provider == 'google':
-            return os.getenv('GOOGLE_API_KEY')
-        return ""
-
-    def load_models(self):
-        provider = self.provider_combo.currentText()
-        api_key = self.get_current_api_key()
-        
-        if not api_key:
-            QMessageBox.warning(self, "Brak Klucza", f"Podaj klucz API dla {provider} przed pobraniem modeli.")
-            return
-
-        self.model_combo.clear()
-        self.model_combo.addItem("Pobieranie...")
-        QApplication.processEvents()
-        
-        models = self.llm_handler.fetch_models(provider, api_key)
-        
-        self.model_combo.clear()
-        if not models or str(models[0]).startswith("Error"):
-             QMessageBox.critical(self, "Błąd", f"Nie udało się pobrać modeli:\n{models[0] if models else 'Unknown'}")
+    def toggle_prompt(self, index):
+        if self.config['active_prompt_index'] == index:
+            self.config['active_prompt_index'] = -1
         else:
-            self.model_combo.addItems(models)
-            QMessageBox.information(self, "Sukces", f"Pobrano {len(models)} modeli.")
+            self.config['active_prompt_index'] = index
+        self.save_config()
+        self.update_buttons()
+
+    def update_buttons(self):
+        active_index = self.config.get('active_prompt_index', -1)
+        for i, btn in enumerate(self.buttons):
+            title = self.config['prompts'][i]['title']
+            if self.config['prompts'][i].get('grounding'):
+                title += " (G)"
+            btn.setText(title)
+            if i == active_index:
+                btn.setStyleSheet("background-color: #3b82f6; color: white; font-weight: bold; font-size: 14px; border-radius: 8px;")
+            else:
+                btn.setStyleSheet("background-color: #f1f5f9; color: black; font-weight: normal; font-size: 14px; border-radius: 8px; border: 1px solid #cbd5e1;")
+
+    def open_edit_window(self, index):
+        p = self.config['prompts'][index]
+        self.edit_window = EditPromptWindow(index, p['title'], p['text'], p.get('grounding', False), self.save_prompt)
+        self.edit_window.show()
+
+    def save_prompt(self, index, title, text, grounding):
+        self.config['prompts'][index]['title'] = title
+        self.config['prompts'][index]['text'] = text
+        self.config['prompts'][index]['grounding'] = grounding
+        self.save_config()
+        self.update_buttons()
 
 if __name__ == '__main__':
+    # Lock mechanism to prevent multiple windows
+    f = open(LOCK_FILE, 'w')
+    try:
+        fcntl.lockf(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except IOError:
+        print("Ustawienia są już otwarte.")
+        sys.exit(0)
+
     app = QApplication(sys.argv)
     window = SettingsWindow()
     window.show()
