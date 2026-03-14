@@ -18,7 +18,7 @@ source venv/bin/activate
 # 3. Python libs
 echo "[3/4] Instalowanie bibliotek Python..."
 pip install --upgrade pip
-pip install azure-cognitiveservices-speech evdev PyQt6 sounddevice numpy
+pip install azure-cognitiveservices-speech evdev PyQt6 sounddevice numpy python-dotenv openai google-generativeai requests
 
 # 4. User permissions
 echo "[4/4] Konfiguracja uprawnień użytkownika..."
@@ -50,4 +50,10 @@ fi
 
 echo ""
 echo "=== Instalacja Zakończona ==="
+echo "Konfigurowanie autostartu..."
+mkdir -p ~/.config/systemd/user/
+cp azure-stt.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable azure-stt.service
+
 echo "Uruchom teraz 'source venv/bin/activate' a następnie './find_device_and_key.py' aby skonfigurować klawiaturę."
